@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/star/annibale_input.c b/bsd/dev/star/annibale_input.c
-index 24bc3c9..7c23e14 100755
+index 24bc3c9..9e5ee0a 100755
 --- a/bsd/dev/star/annibale_input.c
 +++ b/bsd/dev/star/annibale_input.c
 @@ -11,6 +11,7 @@
@@ -10,7 +10,7 @@ index 24bc3c9..7c23e14 100755
  #include <sys/conf.h>
  #include <sys/errno.h>
  #include <sys/proc.h>
-@@ -27,9 +28,18 @@ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
+@@ -27,9 +28,19 @@ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
  static struct annibale_touch touch_queue[TOUCH_QUEUE];
  static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
  static uint32_t touch_posts;                   /* samples ever posted */
@@ -22,6 +22,7 @@ index 24bc3c9..7c23e14 100755
 +extern void lmi_gpu_probe(void);
 +extern void lmi_touch_probe_init(void);
 +extern bool lmi_wifi_init(void);
++extern void lmi_torch_init(void);
  extern void annibale_goodix_init(void);
 +extern uint64_t loader_stub_slot[4];
 +
@@ -29,7 +30,7 @@ index 24bc3c9..7c23e14 100755
  
  /*
   * The touch driver's timing lines ("tl: ..."): tl: s (a swap handed over),
-@@ -123,8 +133,24 @@ touch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -123,8 +134,24 @@ touch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  	}
  	while (touch_head != touch_tail && uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
  		t = touch_queue[touch_head++ % TOUCH_QUEUE];
@@ -54,7 +55,7 @@ index 24bc3c9..7c23e14 100755
  		lck_mtx_lock(&touch_lock);
  		if (error) {
  			break;
-@@ -140,7 +166,10 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+@@ -140,7 +167,10 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
  {
  	struct annibale_touch t;
  
@@ -66,7 +67,7 @@ index 24bc3c9..7c23e14 100755
  	int error = 0;
  
  	while (uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
-@@ -169,14 +198,29 @@ void
+@@ -169,14 +199,30 @@ void
  annibale_input_init(void)
  {
  	int major = cdevsw_add(-1, &touch_cdevsw);
@@ -93,15 +94,25 @@ index 24bc3c9..7c23e14 100755
 +			lmi_touch_probe_init();
 +		}
 +		lmi_wifi_init();
++		lmi_torch_init();
 +		return;
 +	}
  	annibale_goodix_init();          /* boot-arg touchscreen=1: the FTS touch screen */
  	annibale_adreno_init();
  }
 diff --git a/bsd/dev/star/star_platform_stubs.c b/bsd/dev/star/star_platform_stubs.c
-index 00f3dbe..9edf620 100644
+index 00f3dbe..6009536 100644
 --- a/bsd/dev/star/star_platform_stubs.c
 +++ b/bsd/dev/star/star_platform_stubs.c
+@@ -42,7 +42,7 @@ void adreno8_return_quiesce(void) {}
+ void annibale_wifi_stop(void) {}
+ void annibale_wifi_quiesce(void) {}
+ void annibale_haptic_quiesce(void) {}
+-void annibale_torch_quiesce(void) {}
++/* annibale_torch_quiesce() is now provided by bsd/dev/lmi/lmi_torch.c */
+ bool annibale_iris_return_quiesce(void) { return true; }
+ void star_display_quiesce(void) {}
+ void star_display_poweroff(void) {}
 @@ -75,6 +75,68 @@ void star_iosurface_usage(uint32_t *count, uint64_t *bytes)
   * has CONFIG_NO_PRINTF_STRINGS, so printf() is empty and its format strings are gone.
   */
@@ -200,6 +211,139 @@ index 00f3dbe..9edf620 100644
  	return 0;
  }
  
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 705816d..1cafdd1 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -83,6 +83,8 @@
+ 
+ #include <sys/cdefs.h>
+ #include <sys/param.h>
++
++extern void IOLog(const char *format, ...) __printflike(1, 2);
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+@@ -3649,6 +3651,7 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+  * whoever asks, so there is no job description of ours to put the variable in).
+  */
+ static TUNABLE(uint32_t, exec_applog, "applog", 0);
++static TUNABLE(bool, lmi_runningboard_trace_off, "lmi_runningboard_trace_off", false);
+ static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
+ 
+ static bool
+@@ -6960,6 +6963,7 @@ bad:
+  */
+ static char exec_inject_conf[4096];
+ static int star_sbmetal_enabled = -1;
++extern bool lmi_metal_ready;
+ SYSCTL_STRING(_kern, OID_AUTO, exec_inject, CTLFLAG_RW | CTLFLAG_LOCKED, exec_inject_conf, sizeof(exec_inject_conf),
+     "LIBRARY NAME... [; LIBRARY NAME...]: programs started with the library inserted");
+ 
+@@ -6986,7 +6990,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 	size_t namelen, used;
+ 	bool any = false;
+ 
+-	if (*p == 0 || imgp->ip_ndp == NULL) {
++	if ((*p == 0 && !lmi_metal_ready) || imgp->ip_ndp == NULL) {
+ 		return false;
+ 	}
+ 	name = imgp->ip_ndp->ni_cnd.cn_nameptr;
+@@ -7037,7 +7041,7 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		(void) PE_parse_boot_argn("star_sbmetal", &v, sizeof(v));
+ 		star_sbmetal_enabled = v ? 1 : 0;
+ 	}
+-	if (star_sbmetal_enabled && used + 1 + 50 < size &&
++	if ((star_sbmetal_enabled || lmi_metal_ready) && used + 1 + 50 < size &&
+ 	    ((namelen == 11 && strncmp(name, "SpringBoard", 11) == 0) ||
+ 	    (namelen == 10 && strncmp(name, "backboardd", 10) == 0))) {
+ 		static const char exp[] =
+@@ -7050,6 +7054,36 @@ exec_inject_env(struct image_params *imgp, char *env, size_t size)
+ 		env[used] = 0;
+ 		any = true;
+ 	}
++
++	if (namelen == 11 && strncmp(name, "SpringBoard", 11) == 0 && used + 1 + 36 < size) {
++		static const char torch_lib[] = "/annibale/lib/liblmi-torch.dylib";
++		if (any) {
++			env[used++] = ':';
++		}
++		memcpy(env + used, torch_lib, sizeof(torch_lib) - 1);
++		used += sizeof(torch_lib) - 1;
++		env[used] = 0;
++		any = true;
++	}
++
++	/*
++	 * The offline activation daemon is the authority Setup and SpringBoard query.
++	 * It gets its own compatibility library from the mounted /annibale volume.
++	 */
++	if (namelen == sizeof("mobileactivationd") - 1 &&
++	    strncmp(name, "mobileactivationd", sizeof("mobileactivationd") - 1) == 0) {
++		static const char mad[] = "/annibale/lib/libredwood-mad.dylib";
++
++		if (used + (any ? 1 : 0) + sizeof(mad) - 1 < size) {
++			if (any) {
++				env[used++] = ':';
++			}
++			memcpy(env + used, mad, sizeof(mad) - 1);
++			used += sizeof(mad) - 1;
++			env[used] = 0;
++			any = true;
++		}
++	}
+ 	return any;
+ }
+ 
+@@ -7317,8 +7351,9 @@ static char rwa_software_env[] = "RWA_SOFTWARE=1";
+ 	static char sb_metal_env[] = "ANNIBALE_SB_METAL=1";
+ 	uint32_t rwa_software = 0;
+ 
+-	if (injected && PE_parse_boot_argn("rwa_software", &rwa_software, sizeof(rwa_software)) &&
+-	    rwa_software != 0) {
++	const bool metal_software = injected &&
++	    PE_parse_boot_argn("rwa_software", &rwa_software, sizeof(rwa_software)) && rwa_software != 0;
++	if (metal_software) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(rwa_software_env), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+@@ -7329,6 +7364,8 @@ static char rwa_software_env[] = "RWA_SOFTWARE=1";
+ 		}
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
++	}
++	if (injected && (metal_software || lmi_metal_ready)) {
+ 		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(sb_metal_env), UIO_SYSSPACE, TRUE);
+ 		if (error) {
+ 			goto bad;
+@@ -7340,6 +7377,27 @@ static char rwa_software_env[] = "RWA_SOFTWARE=1";
+ 		imgp->ip_argspace -= new_ptr_size;
+ 		imgp->ip_envc++;
+ 	}
++	/*
++	 * RunningBoard's startup enters a synchronous trace call before serving clients.
++	 * Keep that service independent of the logging daemon on the lmi diagnostic boot.
++	 */
++	if (lmi_runningboard_trace_off && imgp->ip_ndp != NULL &&
++	    imgp->ip_ndp->ni_cnd.cn_namelen == sizeof("runningboardd") - 1 &&
++	    memcmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "runningboardd", sizeof("runningboardd") - 1) == 0) {
++		static const char activity_mode[] = "OS_ACTIVITY_MODE=disable";
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(activity_mode), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++		annibale_env_note("runningboardd", activity_mode);
++	}
++
+ 	/*
+ 	 * ... and three for everybody when the logs are wanted on the console (see
+ 	 * exec_applog_path). iOS 26's libsystem_trace also wants ACTIVITY_LOG_STDERR before it
 diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
 index 80fc7d6..6a79baf 100644
 --- a/bsd/miscfs/apfs/apfs_vnops.c

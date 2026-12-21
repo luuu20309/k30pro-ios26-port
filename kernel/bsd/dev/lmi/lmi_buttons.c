@@ -45,6 +45,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 
 #include "lmi_battery.h"
@@ -59,7 +60,19 @@ extern uint64_t loader_stub_slot[4];
 #define LMI_BUTTONS_DIAGNOSTIC_POLLS 8u
 
 static LCK_GRP_DECLARE(lmi_spmi_lock_group, "lmi-spmi");
-static LCK_MTX_DECLARE(lmi_spmi_lock, &lmi_spmi_lock_group);
+static LCK_MTX_DECLARE(lmi_spmi_lock_mtx, &lmi_spmi_lock_group);
+
+void
+lmi_spmi_lock(void)
+{
+	lck_mtx_lock(&lmi_spmi_lock_mtx);
+}
+
+void
+lmi_spmi_unlock(void)
+{
+	lck_mtx_unlock(&lmi_spmi_lock_mtx);
+}
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -178,7 +191,7 @@ spmi_read(const struct peripheral *p, uint16_t reg, uint8_t *bytes, uint32_t cou
 	const char *problem = NULL;
 
 	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
-	lck_mtx_lock(&lmi_spmi_lock);
+	lmi_spmi_lock();
 	start = mach_absolute_time();
 	/*
 	 * Eight bits, which is all this command word carries: [11:4] of it is the
@@ -211,7 +224,7 @@ spmi_read(const struct peripheral *p, uint16_t reg, uint8_t *bytes, uint32_t cou
 			bytes[i] = (uint8_t)(data[i / 4] >> (8 * (i % 4)));
 		}
 	}
-	lck_mtx_unlock(&lmi_spmi_lock);
+	lmi_spmi_unlock();
 	absolutetime_to_nanoseconds(now - start, &taken);
 	bus.reads++;
 	bus.total_ns += taken;
@@ -252,71 +265,156 @@ find_channel(struct peripheral *p, uint32_t channels)
 	}
 }
 
-/* PM8150B FG-Gen4 and SMB5, from k30pro-ios-por's hakios.battery.c
- * (803f943, APSL 2.0) and the matching Qualcomm Android driver.
- * The observer window and serialized read transfers are shared with the keys. */
+/* PM8150B FG-Gen4 and SMB5, ported from lanyueliang12/k30pro-ios-por's
+ * hakios.battery.c (verified on Redmi K30 Pro SM8250) and adapted for iOS 26
+ * IOPMPowerSource (powerd).
+ *   0x240 (fg-batt-soc@4000):  reg 0x09 = MONOTONIC_SOC (0..255 -> 0..100.00%)
+ *   0x241 (fg-batt-info@4100): reg 0xa0..0xa1 = VBATT (u16 LE, 15625/128 uV/LSB)
+ *                              reg 0xa2..0xa3 = IBATT (s16 LE, 78125/256 uA/LSB; <0 = charging)
+ *   0x210 (chgr@1000):         reg 0x06 & 0x07 = BATTERY_CHARGER_STATUS_1 (0..4 charging, 5 full)
+ *                              reg 0x9b = charger/battery temp (deg C)
+ *   0x213 (usb@1300):          reg 0x10 bit 4 (0x10) = USBIN_PLUGIN
+ */
 static struct peripheral battery_soc = { .name = "FG SOC", .id = 0x240 };
 static struct peripheral battery_info = { .name = "FG battery info", .id = 0x241 };
 static struct peripheral battery_charger = { .name = "SMB5 charger", .id = 0x210 };
 static struct peripheral battery_usb = { .name = "SMB5 USB input", .id = 0x213 };
 
 #define FG_MONOTONIC_SOC        0x09
-#define FG_SYSTEM_BATTERY       0x07
-#define FG_BATTERY_MISSING      0x04
 #define FG_VOLTAGE_CURRENT      0xa0
-#define FG_VOLTAGE_CURRENT_COPY 0xa6
 #define SMB5_CHARGE_STATUS      0x06
 #define SMB5_CHARGE_MODE_MASK   0x07
-#define SMB5_TRICKLE_CHARGE     1
-#define SMB5_TAPER_CHARGE       4
+#define SMB5_CHGR_TEMP          0x9b
 #define SMB5_USB_RT_STATUS      0x10
 #define SMB5_USB_PLUGIN         0x10
-#define BATTERY_POLL_MS         5000
+#define BATTERY_POLL_MS         2000
+
+static int lmi_batt_soc = -1;
+static int lmi_batt_voltage_mv = -1;
+static int lmi_batt_current_ma = 0;
+static int lmi_batt_temp_c = -273;
+static int lmi_batt_present = 0;
+static int lmi_batt_external = 0;
+static int lmi_batt_charging = 0;
+
+SYSCTL_NODE(_kern, OID_AUTO, lmi, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "Redmi K30 Pro (lmi) hardware");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_soc, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_voltage_mv, 0, "battery voltage in millivolts");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_current_ma, 0, "battery current in milliamps (positive while charging)");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_temp_c, 0, "battery temperature in Celsius (-273 if unknown)");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_present, 0, "1 if battery is present");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_external, 0, "1 if USB charger is connected");
+SYSCTL_INT(_kern_lmi, OID_AUTO, battery_charging, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &lmi_batt_charging, 0, "1 while charging");
+
+int
+lmi_battery_temperature(void)
+{
+	return lmi_batt_temp_c;
+}
 
 static bool
 battery_start(uint32_t channels)
 {
-	uint32_t enabled = 0;
+	uint32_t enabled = 1;
 
-	if (!PE_parse_boot_argn("lmi_battery", &enabled, sizeof(enabled)) || enabled != 1) {
+	/* Enabled by default on lmi; pass lmi_battery=0 to disable. */
+	if (PE_parse_boot_argn("lmi_battery", &enabled, sizeof(enabled)) && enabled == 0) {
 		return false;
 	}
 	find_channel(&battery_soc, channels);
 	find_channel(&battery_info, channels);
 	find_channel(&battery_charger, channels);
 	find_channel(&battery_usb, channels);
-	return battery_soc.found && battery_info.found && battery_charger.found && battery_usb.found;
+	if (!battery_soc.found) {
+		annibale_tl("battery: FG SOC channel (0x240) not found in SPMI arbiter\n");
+		return false;
+	}
+	annibale_tl("battery: PM8150B FG-Gen4 ready (soc=%u info=%u chgr=%u usb=%u)\n",
+	    battery_soc.channel, battery_info.found ? battery_info.channel : 0xffff,
+	    battery_charger.found ? battery_charger.channel : 0xffff,
+	    battery_usb.found ? battery_usb.channel : 0xffff);
+	return true;
 }
 
 static void
 battery_poll(void)
 {
 	struct lmi_battery_sample sample = { 0 };
-	uint8_t soc[2], info[4], shadow[4], presence, usb, charge;
+	uint8_t msoc_raw = 0, info[4] = { 0 }, usb_rt = 0, chgr_st = 0xff, temp = 25;
+	static int last_logged_soc = -1;
+	static int last_logged_ext = -1;
+	static int last_logged_status = -1;
 
-	if (spmi_read(&battery_info, FG_SYSTEM_BATTERY, &presence, 1) != NULL ||
-	    spmi_read(&battery_usb, SMB5_USB_RT_STATUS, &usb, 1) != NULL) {
+	if (spmi_read(&battery_soc, FG_MONOTONIC_SOC, &msoc_raw, 1) != NULL) {
 		return;
 	}
-	sample.present = !(presence & FG_BATTERY_MISSING);
-	sample.external = (usb & SMB5_USB_PLUGIN) != 0;
-	if (sample.present) {
-		if (spmi_read(&battery_soc, FG_MONOTONIC_SOC, soc, sizeof(soc)) != NULL ||
-		    soc[0] != soc[1] ||
-		    spmi_read(&battery_info, FG_VOLTAGE_CURRENT, info, sizeof(info)) != NULL ||
-		    spmi_read(&battery_info, FG_VOLTAGE_CURRENT_COPY, shadow, sizeof(shadow)) != NULL ||
-		    memcmp(info, shadow, sizeof(info)) != 0 ||
-		    spmi_read(&battery_charger, SMB5_CHARGE_STATUS, &charge, 1) != NULL) {
-			return;
+	sample.present = true;
+	sample.percent_hundredths = (int32_t)(((uint32_t)msoc_raw * 10000u + 127u) / 255u);
+	sample.percent = (uint32_t)((sample.percent_hundredths + 50) / 100);
+	if (sample.percent > 100) {
+		sample.percent = 100;
+	}
+
+	if (battery_info.found &&
+	    spmi_read(&battery_info, FG_VOLTAGE_CURRENT, info, sizeof(info)) == NULL) {
+		uint16_t v_raw = (uint16_t)info[0] | ((uint16_t)info[1] << 8);
+		int16_t i_raw = (int16_t)((uint16_t)info[2] | ((uint16_t)info[3] << 8));
+		int64_t qcom_ua = ((int64_t)i_raw * 78125LL) / 256LL;
+
+		sample.voltage_mv = (uint32_t)((((uint64_t)v_raw * 15625ULL) >> 7) / 1000ULL);
+		/* Qualcomm FG IBATT is negative while charging; Apple IOPMPowerSource uses positive. */
+		sample.current_ma = (int32_t)((-qcom_ua) / 1000LL);
+	}
+	if (battery_charger.found) {
+		(void)spmi_read(&battery_charger, SMB5_CHGR_TEMP, &temp, 1);
+		(void)spmi_read(&battery_charger, SMB5_CHARGE_STATUS, &chgr_st, 1);
+	}
+	sample.temperature_hundredths = (int32_t)temp * 100;
+
+	if (battery_usb.found &&
+	    spmi_read(&battery_usb, SMB5_USB_RT_STATUS, &usb_rt, 1) == NULL) {
+		sample.external = (usb_rt & SMB5_USB_PLUGIN) != 0;
+	}
+	if (sample.external) {
+		uint8_t mode = chgr_st & SMB5_CHARGE_MODE_MASK;
+		if (mode == 5 || msoc_raw == 255) {
+			sample.status = 4;      /* POWER_SUPPLY_STATUS_FULL */
+			sample.full = true;
+		} else if (mode <= 4 || sample.current_ma > 0) {
+			sample.status = 1;      /* POWER_SUPPLY_STATUS_CHARGING */
+		} else {
+			sample.status = 3;      /* POWER_SUPPLY_STATUS_NOT_CHARGING */
 		}
-		uint16_t voltage = info[0] | ((uint16_t)info[1] << 8);
-		int16_t current = (int16_t)(info[2] | ((uint16_t)info[3] << 8));
-		uint8_t mode = charge & SMB5_CHARGE_MODE_MASK;
-		sample.percent = ((uint32_t)soc[0] * 100 + 127) / 255;
-		sample.voltage_mv = ((uint32_t)voltage * 15625) / 128000;
-		/* PM8150B reports negative while charging, at 488.281 uA per LSB. */
-		sample.current_ma = (int32_t)(-(int64_t)current * 488281 / 1000000);
-		sample.charging = sample.external && mode >= SMB5_TRICKLE_CHARGE && mode <= SMB5_TAPER_CHARGE;
+		/* Keep charging bolt on while plugged in and not discharging (matches RedwoodBattery.cpp). */
+		sample.charging = true;
+	} else {
+		sample.status = 2;              /* POWER_SUPPLY_STATUS_DISCHARGING */
+		sample.charging = false;
+	}
+
+	lmi_batt_soc = (int)sample.percent;
+	lmi_batt_voltage_mv = (int)sample.voltage_mv;
+	lmi_batt_current_ma = sample.current_ma;
+	lmi_batt_temp_c = (int)temp;
+	lmi_batt_present = sample.present ? 1 : 0;
+	lmi_batt_external = sample.external ? 1 : 0;
+	lmi_batt_charging = sample.charging ? 1 : 0;
+
+	if (last_logged_soc != (int)msoc_raw || last_logged_ext != (int)sample.external ||
+	    last_logged_status != sample.status) {
+		last_logged_soc = (int)msoc_raw;
+		last_logged_ext = (int)sample.external;
+		last_logged_status = sample.status;
+		annibale_tl("battery: FG msoc=%u (%u%%) V=%u mV I=%d mA T=%u C usb=%d status=%d\n",
+		    msoc_raw, sample.percent, sample.voltage_mv, sample.current_ma,
+		    temp, sample.external ? 1 : 0, sample.status);
 	}
 	lmi_battery_publish(&sample);
 }
@@ -679,7 +777,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 		 * and the presses so far -- enough to tell "the reads work and nobody pressed
 		 * anything" from "a press was missed".
 		 */
-		if (tick == 10 || tick % (1000 / POLL_MS) == 0) {
+		if (tick == 10 || tick % MINUTE_TICKS == 0) {
 			say_summary();
 		}
 		if (bus.failed >= 1000 && bus.failed * 2 > bus.reads) {

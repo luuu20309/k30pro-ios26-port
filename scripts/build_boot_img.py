@@ -187,8 +187,11 @@ gpu_orig = obj / "bsd/RELEASE/lmi-gpu-desktop.o"
 ufs_orig = obj / "bsd/RELEASE/annibale_ufs.o"
 vfs_orig = obj / "bsd/RELEASE/vfs_syscalls.o"
 apfs_orig = obj / "bsd/RELEASE/apfs_vnops.o"
+exec_orig = obj / "bsd/RELEASE/kern_exec.o"
 stubs_orig = obj / "bsd/RELEASE/star_platform_stubs.o"
 input_orig = obj / "bsd/RELEASE/annibale_input.o"
+buttons_orig = obj / "bsd/RELEASE/lmi_buttons.o"
+pwrsrc_orig = obj / "iokit/RELEASE/IOPMPowerSource.cpo"
 netstack_orig = obj / "iokit/RELEASE/MiniIONetworkStack.cpo"
 pe_orig = obj / "pexpert/RELEASE/pe_init.o"
 kalloc_orig = obj / "osfmk/RELEASE/kalloc.o"
@@ -198,11 +201,14 @@ old_gpu = [p for p in objects if p.name == "lmi-gpu-desktop.o"]
 old_ufs = [p for p in objects if p.name == "annibale_ufs.o"]
 old_vfs = [p for p in objects if p.name == "vfs_syscalls.o"]
 old_apfs = [p for p in objects if p.name == "apfs_vnops.o"]
+old_exec = [p for p in objects if p.name == "kern_exec.o"]
 old_stubs = [p for p in objects if p.name == "star_platform_stubs.o"]
 old_input = [p for p in objects if p.name == "annibale_input.o"]
+old_buttons = [p for p in objects if p.name == "lmi_buttons.o"]
+old_pwrsrc = [p for p in objects if p.name == "IOPMPowerSource.cpo"]
 old_pe = [p for p in objects if p.name == "pe_init.o"]
 old_kalloc = [p for p in objects if p.name == "kalloc.o"]
-assert len(old_sleh) == 1 and len(old_gpu) == 1 and len(old_ufs) == 1 and len(old_vfs) == 1 and len(old_apfs) == 1 and len(old_stubs) == 1 and len(old_input) == 1 and len(old_pe) == 1 and len(old_kalloc) == 1
+assert len(old_sleh) == 1 and len(old_gpu) == 1 and len(old_ufs) == 1 and len(old_vfs) == 1 and len(old_apfs) == 1 and len(old_exec) == 1 and len(old_stubs) == 1 and len(old_input) == 1 and len(old_buttons) == 1 and len(old_pwrsrc) == 1 and len(old_pe) == 1 and len(old_kalloc) == 1
 
 replacements = {
     old_sleh[0]: compile_object(sleh_orig, candidate),
@@ -210,8 +216,11 @@ replacements = {
     old_ufs[0]: compile_object(ufs_orig, candidate),
     old_vfs[0]: compile_object(vfs_orig, candidate),
     old_apfs[0]: compile_object(apfs_orig, candidate),
+    old_exec[0]: compile_object(exec_orig, candidate),
     old_stubs[0]: compile_object(stubs_orig, candidate),
     old_input[0]: compile_object(input_orig, candidate),
+    old_buttons[0]: compile_object(buttons_orig, candidate),
+    old_pwrsrc[0]: compile_object(pwrsrc_orig, candidate),
     old_pe[0]: compile_object(pe_orig, candidate, pe_source),
 }
 wifi_dir = repo / "bsd/dev/lmi/wifi"
@@ -235,9 +244,10 @@ fw_asm_o = candidate / "lmi_wifi_fw_blob.o"
 run(["xcrun", "clang", "-target", "arm64-apple-ios16.5", "-c", str(wifi_dir / "lmi_wifi_fw.S"), "-o", str(fw_asm_o)],
     str(wifi_dir), candidate / "lmi_wifi_fw_blob.o.log")
 extra_objects.append(fw_asm_o)
+extra_objects.append(compile_extra(input_orig, candidate, repo / "bsd/dev/lmi/lmi_torch.c", "lmi_torch.o"))
 extra_objects.append(compile_extra(netstack_orig, candidate, repo / "iokit/Kernel/RedwoodWLAN.cpp", "RedwoodWLAN.cpo"))
 extra_objects.append(Path("/Volumes/SSD/Codex-K30Pro-iOS26/work/wifi-build/out/ath11k.o"))
-print("Compiled core + QCA6390 Wi-Fi objects (+ ath11k.o + RedwoodWLAN.cpo)", flush=True)
+print("Compiled core + PM8150B Battery + PM8150L Torch + QCA6390 Wi-Fi objects", flush=True)
 
 kernel = link(candidate, [replacements.get(path, path) for path in objects] + extra_objects)
 allocator = profile / "kalloc.c"
@@ -267,7 +277,9 @@ print(f"Boot-args length: {len(new_args) + 32}/608 bytes", flush=True)
 symbols = subprocess.check_output(["xcrun", "nm", "-n", candidate / "kernel.unstripped"], text=True)
 for symbol in ("_pac_stats_init", "_pac_stats_report", "_pac_percpu_traps",
                "_lmi_desktop_submit", "_lmi_desktop_to_memory",
-               "_lmi_wifi_init", "_lx_start", "_RedwoodWLANStart", "_redwood_apple80211_ioctl"):
+               "_lmi_wifi_init", "_lx_start", "_RedwoodWLANStart", "_redwood_apple80211_ioctl",
+               "_lmi_battery_publish", "_lmi_spmi_lock", "_lmi_battery_temperature",
+               "_lmi_torch_init", "_lmi_torch_publish_dt", "_annibale_torch_quiesce"):
     assert re.search(rf" {symbol}$", symbols, re.M), symbol
 for executable in (entries[0][1], new_kernel):
     assert struct.unpack_from("<III", executable)[:2] == (0xfeedfacf, 0x100000c)
@@ -276,7 +288,9 @@ for executable in (entries[0][1], new_kernel):
             entry = struct.unpack_from("<Q", executable, offset + 272)[0]
             assert entry != 0
 
-updated_entries = [(b"kernel", new_kernel), entries[1]]
+torch_ramdisk = Path("/Volumes/SSD/Codex-K30Pro-iOS26/work/torch-bridge/ramdisk-torch.apfs")
+ramdisk_entry = (b"ramdisk", torch_ramdisk.read_bytes()) if torch_ramdisk.is_file() else entries[1]
+updated_entries = [(b"kernel", new_kernel), ramdisk_entry]
 payload = boot.make_xnup(updated_entries)
 assert len(payload) <= 0x03fff000
 kernel_part = gzip.compress(firmware + payload + bytes(-len(payload) % 16), compresslevel=9, mtime=0) + dtb
