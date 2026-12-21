@@ -1,0 +1,20 @@
+/* XNU bindings for the upstream lmi hardware diagnostic. */
+#define boot_arg lmi_adreno_tile_arg
+#define io_map lmi_adreno_io_map
+#define io_map_memory lmi_adreno_map_memory
+#define log_line lmi_adreno_log_line
+#define log_hex lmi_adreno_log_hex
+#define image_file annibale_image_file
+#define alloc_contiguous IOMallocContiguous
+#define pa_of kvtophys
+#define clean_cache clean_dcache
+#define delay delay_for_interval
+#define kmem_alloc_tagged lmi_adreno_alloc_wired
+#define kmem_free3 lmi_adreno_free_wired
+#define kernel_map_value lmi_adreno_kernel_map
+#define boot_args_ptr lmi_adreno_boot_args
+#define xnu_page_size lmi_adreno_page_size
+#define xnu_page_shift lmi_adreno_page_shift
+#define g_phys_base gPhysBase
+#define g_phys_size gPhysSize
+#define lmi_gpu_probe lmi_adreno_run_tile

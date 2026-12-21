@@ -1,0 +1,1065 @@
+diff --git a/bsd/dev/star/annibale_input.c b/bsd/dev/star/annibale_input.c
+index 24bc3c9..7c23e14 100755
+--- a/bsd/dev/star/annibale_input.c
++++ b/bsd/dev/star/annibale_input.c
+@@ -11,6 +11,7 @@
+ #include <kern/locks.h>
+ #include <libkern/libkern.h>
+ #include <miscfs/devfs/devfs.h>
++#include <pexpert/pexpert.h>
+ #include <sys/conf.h>
+ #include <sys/errno.h>
+ #include <sys/proc.h>
+@@ -27,9 +28,18 @@ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
+ static struct annibale_touch touch_queue[TOUCH_QUEUE];
+ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
+ static uint32_t touch_posts;                   /* samples ever posted */
++static uint32_t lmi_input_latency_samples;
+ 
+ extern void annibale_adreno_init(void);
++extern bool lmi_input_handoff_matches(void);
++extern void lmi_buttons_init(void);
++extern void lmi_gpu_probe(void);
++extern void lmi_touch_probe_init(void);
++extern bool lmi_wifi_init(void);
+ extern void annibale_goodix_init(void);
++extern uint64_t loader_stub_slot[4];
++
++#define LMI_SYSTEM_BOOT_CHECKPOINT 62u
+ 
+ /*
+  * The touch driver's timing lines ("tl: ..."): tl: s (a swap handed over),
+@@ -123,8 +133,24 @@ touch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	}
+ 	while (touch_head != touch_tail && uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
+ 		t = touch_queue[touch_head++ % TOUCH_QUEUE];
++		const uint32_t pending = touch_tail - touch_head;
++		const bool trace = lmi_input_latency_samples != 0 && t.type != ANNIBALE_TOUCH_MOVE;
++		if (trace) {
++			lmi_input_latency_samples--;
++		}
+ 		lck_mtx_unlock(&touch_lock);
+ 		error = uiomove((caddr_t)&t, sizeof(t), uio);
++		if (error == 0 && trace) {
++			uint64_t elapsed;
++			absolutetime_to_nanoseconds(mach_absolute_time() - t.time, &elapsed);
++			annibale_tl("lmi input latency: type=%u finger=%u queue=%u to-read=%llu us\n",
++			    t.type, t.finger, pending, elapsed / NSEC_PER_USEC);
++		}
++		if (error == 0 && (t.type == ANNIBALE_BUTTON_DOWN || t.type == ANNIBALE_BUTTON_UP) &&
++		    lmi_input_handoff_matches()) {
++			annibale_tl("lmi input: %s read button %u %s\n", proc_best_name(current_proc()),
++			    t.finger, t.type == ANNIBALE_BUTTON_DOWN ? "down" : "up");
++		}
+ 		lck_mtx_lock(&touch_lock);
+ 		if (error) {
+ 			break;
+@@ -140,7 +166,10 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ {
+ 	struct annibale_touch t;
+ 
+-	annibale_goodix_init();          /* started on the first write: the probe's prints then land late enough to be read */
++	/* The star touchscreen backend also starts on the first write. */
++	if (!lmi_input_handoff_matches()) {
++		annibale_goodix_init();
++	}
+ 	int error = 0;
+ 
+ 	while (uio_resid(uio) >= (user_ssize_t)sizeof(t)) {
+@@ -169,14 +198,29 @@ void
+ annibale_input_init(void)
+ {
+ 	int major = cdevsw_add(-1, &touch_cdevsw);
++	bool published = major >= 0 && devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
++	    "annibale-touch") != NULL;
+ 
+-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666,
+-	    "annibale-touch") == NULL) {
++	if (!published) {
+ 		printf("annibale-touch: cannot create the device\n");
+ 	} else {
+ 		printf("annibale-touch: device ready\n");
+ 	}
+ 
++	if (lmi_input_handoff_matches()) {
++		PE_parse_boot_argn("lmi_input_latency", &lmi_input_latency_samples,
++		    sizeof(lmi_input_latency_samples));
++		annibale_tl("lmi input: /dev/annibale-touch %s\n", published ? "ready" : "unavailable");
++		if (loader_stub_slot[2] == LMI_SYSTEM_BOOT_CHECKPOINT) {
++			lmi_gpu_probe();
++		}
++		if (published) {
++			lmi_buttons_init();
++			lmi_touch_probe_init();
++		}
++		lmi_wifi_init();
++		return;
++	}
+ 	annibale_goodix_init();          /* boot-arg touchscreen=1: the FTS touch screen */
+ 	annibale_adreno_init();
+ }
+diff --git a/bsd/dev/star/star_platform_stubs.c b/bsd/dev/star/star_platform_stubs.c
+index 00f3dbe..9edf620 100644
+--- a/bsd/dev/star/star_platform_stubs.c
++++ b/bsd/dev/star/star_platform_stubs.c
+@@ -75,6 +75,68 @@ void star_iosurface_usage(uint32_t *count, uint64_t *bytes)
+  * has CONFIG_NO_PRINTF_STRINGS, so printf() is empty and its format strings are gone.
+  */
+ extern void IOLog(const char *format, ...) __printflike(1, 2);
++extern bool lmi_input_handoff_matches(void);
++extern void loader_checkpoint(uint64_t);
++extern void *current_task(void);
++extern void pac_register_annibale_images(void *task, uint64_t driver_base, uint64_t air_base);
++extern int cpu_number(void);
++extern void *processor_array[];
++extern void *thread_bind(void *processor);
++
++static uint32_t star_a77_rr = 0;
++static uint32_t star_bb_rr = 0;
++static int star_a77_bound_logged = 0;
++
++static void
++star_steer_to_a77(pid_t pid, const char *text)
++{
++	int cur = cpu_number();
++	if (cur >= 4) {
++		return;
++	}
++	int target;
++	if (strnstr(text, "backboardd", 64) != NULL) {
++		/* First backboardd thread ALWAYS goes to Prime CPU 7 (2.84 GHz), next to Big CPU 5. */
++		uint32_t n = os_atomic_inc_orig(&star_bb_rr, relaxed);
++		target = (n == 0) ? 7 : ((n & 1) ? 5 : 7);
++	} else if (strnstr(text, "SpringBoard", 64) != NULL) {
++		uint32_t n = os_atomic_inc_orig(&star_a77_rr, relaxed);
++		target = (n & 1) ? 4 : 6;
++	} else {
++		target = 4 + (int)(os_atomic_inc_orig(&star_a77_rr, relaxed) & 3);
++	}
++	if (processor_array[target] != NULL) {
++		(void)thread_bind(processor_array[target]);
++		if (star_a77_bound_logged < 16) {
++			star_a77_bound_logged++;
++			IOLog("lmi: bound pid %d thread to A77 cpu %d (was cpu %d)\n", pid, target, cur);
++		}
++	}
++}
++
++static uint64_t
++star_parse_hex_u64(const char *s)
++{
++	uint64_t v = 0;
++	if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
++		s += 2;
++	}
++	while (*s) {
++		char c = *s++;
++		uint64_t d;
++		if (c >= '0' && c <= '9') {
++			d = (uint64_t)(c - '0');
++		} else if (c >= 'a' && c <= 'f') {
++			d = (uint64_t)(c - 'a' + 10);
++		} else if (c >= 'A' && c <= 'F') {
++			d = (uint64_t)(c - 'A' + 10);
++		} else {
++			break;
++		}
++		v = (v << 4) | d;
++	}
++	return v;
++}
+ 
+ #define STAR_SAY_PER_SECOND 200
+ 
+@@ -110,7 +172,27 @@ star_say_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused
+ 	if (++said > STAR_SAY_PER_SECOND) {
+ 		return 0;
+ 	}
+-	IOLog("say %d %s\n", proc_selfpid(), text);
++	pid_t pid = proc_selfpid();
++	IOLog("say %d %s\n", pid, text);
++	if (strnstr(text, "annibalemetal[", length) != NULL ||
++	    strnstr(text, "ir3 wait:", length) != NULL ||
++	    strnstr(text, "images: driver 0x", length) != NULL) {
++		star_steer_to_a77(pid, text);
++	}
++	const char *drv = strnstr(text, "images: driver 0x", length);
++	if (drv != NULL) {
++		uint64_t dbase = star_parse_hex_u64(drv + 15);
++		const char *air = strnstr(drv, " air 0x", length - (size_t)(drv - text));
++		uint64_t abase = air != NULL ? star_parse_hex_u64(air + 5) : 0;
++		if (dbase != 0 || abase != 0) {
++			pac_register_annibale_images((void *)current_task(), dbase, abase);
++			IOLog("lmi: registered annibale PAC JIT pid %d driver=0x%llx air=0x%llx\n",
++			    pid, (unsigned long long)dbase, (unsigned long long)abase);
++		}
++	}
++	if (pid == 1 && lmi_input_handoff_matches() && strcmp(text, "LMI_RAM_ROOT_PID1") == 0) {
++		loader_checkpoint(58);
++	}
+ 	return 0;
+ }
+ 
+diff --git a/bsd/miscfs/apfs/apfs_vnops.c b/bsd/miscfs/apfs/apfs_vnops.c
+index 80fc7d6..6a79baf 100644
+--- a/bsd/miscfs/apfs/apfs_vnops.c
++++ b/bsd/miscfs/apfs/apfs_vnops.c
+@@ -314,6 +314,25 @@ apfs_vnop_lookup(struct vnop_lookup_args *ap)
+ 		error = apfs_lookup(&am->am_vol, dn->an_id, cnp->cn_nameptr,
+ 		    (size_t)cnp->cn_namelen, &id, &dt);
+ 	}
++	/* Standalone dylibs keep their original location in the expanded OS Cryptex. */
++	if (error == ENOENT && cnp->cn_nameiop == LOOKUP && am->am_os_cryptex_lib_id != 0 &&
++	    dn->an_id == am->am_usr_lib_id) {
++		static const char *const cryptex_libraries[] = {
++			"libobjc-trampolines.dylib",
++			"libffi-trampolines.dylib",
++			"libramrod.dylib",
++		};
++
++		for (size_t i = 0; i < sizeof(cryptex_libraries) / sizeof(cryptex_libraries[0]); i++) {
++			size_t length = strlen(cryptex_libraries[i]);
++			if ((size_t)cnp->cn_namelen == length &&
++			    memcmp(cnp->cn_nameptr, cryptex_libraries[i], length) == 0) {
++				error = apfs_lookup(&am->am_vol, am->am_os_cryptex_lib_id,
++				    cnp->cn_nameptr, length, &id, &dt);
++				break;
++			}
++		}
++	}
+ 	if (error == ENOENT && am->am_nsynth > 0) {
+ 		const struct apfs_synth *sy = apfs_synth_find(am, dn->an_id, cnp->cn_nameptr,
+ 		    (size_t)cnp->cn_namelen);
+@@ -803,6 +822,42 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
+ 		}
+ 	}
+ 
++	if (error == 0 && (size == 1198951ULL || size == 2280931ULL)) {
++		const char *vname = vnode_getname(vp);
++		if (vname != NULL) {
++			if (strcmp(vname, "launchd.plist") == 0) {
++				extern void loader_log_line(const char *);
++				uint8_t *buf = (uint8_t *)address + upl_offset;
++				size_t buflen = (size_t)(end - offset);
++
++				if (size == 1198951ULL && offset <= 519680 && end >= 519651 + 29) {
++					uint8_t *hit = buf + (519651 - offset);
++					if (memcmp(hit, "com.apple.cache_delete.public", 29) == 0) {
++						hit[23] = 'x';
++						loader_log_line("lmi: masked com.apple.cache_delete.public in launchd.plist\n");
++					}
++				}
++				/* Unmask com.apple.wifid's _LimitLoadToDeviceTree gate so launchd starts /usr/sbin/wifid. */
++				if (buflen > 70) {
++					for (size_t i = 0; i + 70 <= buflen; i++) {
++						if (buf[i] == '_' &&
++						    memcmp(buf + i, "_LimitLoadToDeviceTree", 22) == 0) {
++							for (size_t j = 22; j + 15 <= 70 && i + j + 15 <= buflen; j++) {
++								if (buf[i + j] == '/' &&
++								    memcmp(buf + i + j, "/usr/sbin/wifid", 15) == 0) {
++									buf[i] = 'X';
++									loader_log_line("lmi: unmasked com.apple.wifid _LimitLoadToDeviceTree in launchd.plist\n");
++									break;
++								}
++							}
++						}
++					}
++				}
++			}
++			vnode_putname(vname);
++		}
++	}
++
+ 	ubc_upl_unmap(upl);
+ 	/* (the counts: without the lock, which would be taken for nothing else) */
+ 	if (lp != NULL) {
+diff --git a/bsd/vfs/vfs_syscalls.c b/bsd/vfs/vfs_syscalls.c
+index 942dc24..64a47c6 100644
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -121,6 +121,8 @@
+ #include <bsm/audit_kevents.h>
+ 
+ #include <mach/mach_types.h>
++#include <mach/clock_types.h>
++#include <uuid/uuid.h>
+ #include <kern/exc_guard.h>
+ #include <kern/kern_types.h>
+ #include <kern/kalloc.h>
+@@ -10543,6 +10545,309 @@ mkdir_extended(proc_t p, struct mkdir_extended_args *uap, __unused int32_t *retv
+ 	return ciferror;
+ }
+ 
++extern void loader_log_line(const char *line);
++
++static int
++lmi_prepare_keychain_directory(vfs_context_t ctx)
++{
++	static const char path[] = "/private/var/Keychains";
++	/* Match the _securityd account in the iOS 26 system image. */
++	const uid_t securityd_uid = 64;
++	const gid_t securityd_gid = 64;
++	struct vnode_attr va;
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_uid, securityd_uid);
++	VATTR_SET(&va, va_gid, securityd_gid);
++	VATTR_SET(&va, va_mode, 0700);
++	int error = mkdir1at(ctx, CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
++	if (error != EEXIST) {
++		return error;
++	}
++
++	vnode_t vp;
++	error = vnode_lookup(path, VNODE_LOOKUP_NOFOLLOW_ANY, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	if (!vnode_isdir(vp)) {
++		error = ENOTDIR;
++	} else {
++		VATTR_INIT(&va);
++		VATTR_WANTED(&va, va_uid);
++		VATTR_WANTED(&va, va_gid);
++		VATTR_WANTED(&va, va_mode);
++		error = vnode_getattr(vp, &va, ctx);
++		/* Repair the directory seeded by earlier K30 Pro images. */
++		if (error == 0 && va.va_uid == 0 && va.va_gid == 0 && (va.va_mode & ALLPERMS) == 0755) {
++			VATTR_INIT(&va);
++			VATTR_SET(&va, va_uid, securityd_uid);
++			VATTR_SET(&va, va_gid, securityd_gid);
++			VATTR_SET(&va, va_mode, 0700);
++			error = vnode_setattr(vp, &va, ctx);
++		} else if (error == 0 && (va.va_uid != securityd_uid || va.va_gid != securityd_gid)) {
++			error = EPERM;
++		}
++	}
++	vnode_put(vp);
++	return error;
++}
++
++static int
++lmi_seed_persona_manifest(vfs_context_t ctx)
++{
++	/* Binary plist with manifest version 1, generation 1, and an empty user dictionary. */
++	static const unsigned char manifest[] = {
++		0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd3, 0x01, 0x02, 0x03,
++		0x04, 0x04, 0x05, 0x5f, 0x10, 0x16, 0x55, 0x73, 0x65, 0x50, 0x65, 0x72,
++		0x73, 0x6f, 0x6e, 0x61, 0x47, 0x65, 0x6e, 0x65, 0x72, 0x61, 0x74, 0x69,
++		0x6f, 0x6e, 0x49, 0x44, 0x5f, 0x10, 0x19, 0x55, 0x73, 0x65, 0x50, 0x65,
++		0x72, 0x73, 0x6f, 0x6e, 0x61, 0x4d, 0x61, 0x6e, 0x69, 0x66, 0x65, 0x73,
++		0x74, 0x56, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x5f, 0x10, 0x15, 0x55,
++		0x73, 0x65, 0x72, 0x50, 0x65, 0x72, 0x73, 0x6f, 0x6e, 0x61, 0x44, 0x69,
++		0x63, 0x74, 0x69, 0x6f, 0x6e, 0x61, 0x72, 0x79, 0x10, 0x01, 0xd0, 0x08,
++		0x0f, 0x28, 0x44, 0x5c, 0x5e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
++		0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
++		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++		0x5f,
++	};
++	vnode_t vp;
++	int error = vnode_open("/private/var/keybags/persona.kb", FWRITE | O_CREAT | O_EXCL | O_NOFOLLOW,
++	    0600, 0, &vp, ctx);
++	if (error == EEXIST) {
++		return 0;
++	}
++	if (error != 0) {
++		return error;
++	}
++	int remaining = 0;
++	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)manifest, sizeof(manifest), 0,
++	    UIO_SYSSPACE, IO_UNIT, vfs_context_ucred(ctx), &remaining, vfs_context_proc(ctx));
++	int close_error = vnode_close(vp, FWRITE, ctx);
++	if (error != 0) {
++		return error;
++	}
++	return remaining != 0 ? EIO : close_error;
++}
++
++static int lmi_seen_logged = 0;
++
++static void
++lmi_purge_recursive(vfs_context_t ctx, const char *dirpath, int depth)
++{
++	if (depth > 10) {
++		return;
++	}
++	vnode_t dvp = NULLVP;
++	if (vnode_lookup(dirpath, VNODE_LOOKUP_NOFOLLOW_ANY, &dvp, ctx) != 0) {
++		return;
++	}
++	if (!vnode_isdir(dvp)) {
++		vnode_put(dvp);
++		return;
++	}
++	char *buf = kalloc_data(4096, Z_WAITOK);
++	if (buf == NULL) {
++		vnode_put(dvp);
++		return;
++	}
++	size_t dirlen = strlen(dirpath);
++	bool interesting_dir = (strnstr(dirpath, "Caches", dirlen) != NULL ||
++	    strnstr(dirpath, "MobileInstallation", dirlen) != NULL ||
++	    strnstr(dirpath, "SpringBoard", dirlen) != NULL ||
++	    strnstr(dirpath, "/lsd", dirlen) != NULL ||
++	    strnstr(dirpath, "installd", dirlen) != NULL);
++	off_t offset = 0;
++	int eofflag = 0;
++	while (!eofflag) {
++		uio_t uio = uio_create(1, offset, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(buf), 4096);
++		int err = VNOP_READDIR(dvp, uio, 0, &eofflag, NULL, ctx);
++		size_t got = 4096 - (size_t)uio_resid(uio);
++		offset = uio_offset(uio);
++		uio_free(uio);
++		if (err != 0 || got == 0) {
++			break;
++		}
++		size_t pos = 0;
++		while (pos + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= got) {
++			struct dirent *de = (struct dirent *)(buf + pos);
++			if (de->d_reclen == 0 || pos + de->d_reclen > got) {
++				break;
++			}
++			pos += de->d_reclen;
++			if (de->d_name[0] == '.') {
++				continue;
++			}
++			if (strcmp(de->d_name, "mesa-annibale") == 0 ||
++			    strcmp(de->d_name, "MobileAsset") == 0 ||
++			    strcmp(de->d_name, "Keychains") == 0 ||
++			    strcmp(de->d_name, "Preferences") == 0) {
++				continue;
++			}
++			char full[384];
++			snprintf(full, sizeof(full), "%s/%s", dirpath, de->d_name);
++			if (de->d_type == DT_DIR) {
++				lmi_purge_recursive(ctx, full, depth + 1);
++			} else if (de->d_type == DT_REG || de->d_type == DT_UNKNOWN) {
++				size_t namelen = strlen(de->d_name);
++				bool match = (strnstr(de->d_name, ".csstore", namelen) != NULL ||
++				    strnstr(de->d_name, "LaunchServices", namelen) != NULL ||
++				    strnstr(de->d_name, "LastBuildInfo", namelen) != NULL ||
++				    strnstr(de->d_name, "BuildInfo", namelen) != NULL ||
++				    strnstr(de->d_name, "MobileInstallation", namelen) != NULL ||
++				    strnstr(de->d_name, "mobile.installation", namelen) != NULL ||
++				    strnstr(de->d_name, "lsd", namelen) != NULL ||
++				    strnstr(de->d_name, "IconState", namelen) != NULL ||
++				    strnstr(de->d_name, "IconsCache", namelen) != NULL ||
++				    strnstr(de->d_name, "SystemApp", namelen) != NULL);
++				if (match) {
++					int uerr = unlink1(ctx, NULLVP, CAST_USER_ADDR_T(full), UIO_SYSSPACE, 0);
++					char note[420];
++					snprintf(note, sizeof(note), "lmi: purged %s -> %d\n", full, uerr);
++					loader_log_line(note);
++				} else if (interesting_dir && lmi_seen_logged < 80) {
++					lmi_seen_logged++;
++					char note[420];
++					snprintf(note, sizeof(note), "lmi: seen %s\n", full);
++					loader_log_line(note);
++				}
++			}
++		}
++	}
++	kfree_data(buf, 4096);
++	vnode_put(dvp);
++}
++
++int
++lmi_mount_ramvar(void)
++{
++	static const struct {
++		const char *path;
++		mode_t mode;
++		uid_t uid;
++		gid_t gid;
++	} directories[] = {
++		{ "/private/var/containers", 0755, 0, 0 },
++		{ "/private/var/containers/Data", 0755, 0, 0 },
++		{ "/private/var/containers/Shared", 0755, 0, 0 },
++		{ "/private/var/containers/Bundle", 0755, 0, 0 },
++		{ "/private/var/db", 0755, 0, 0 },
++		{ "/private/var/db/diagnostics", 0755, 272, 272 },
++		{ "/private/var/db/diagnostics/timesync", 0755, 272, 272 },
++		{ "/private/var/db/timezone", 0755, 0, 0 },
++		{ "/private/var/db/uuidtext", 0755, 272, 272 },
++		{ "/private/var/folders", 0755, 0, 0 },
++		{ "/private/var/keybags", 0700, 0, 0 },
++		{ "/private/var/log", 0755, 0, 0 },
++		{ "/private/var/log/com.apple.xpc.launchd", 0755, 0, 0 },
++		{ "/private/var/mobile", 0711, 501, 501 },
++		{ "/private/var/mobile/Containers", 0755, 501, 501 },
++		{ "/private/var/mobile/Containers/Data", 0755, 501, 501 },
++		{ "/private/var/mobile/Containers/Shared", 0755, 501, 501 },
++		{ "/private/var/mobile/Library", 0755, 501, 501 },
++		{ "/private/var/mobile/Library/Caches", 0755, 501, 501 },
++		{ "/private/var/mobile/Library/Preferences", 0755, 501, 501 },
++		{ "/private/var/mobile/tmp", 0700, 501, 501 },
++		{ "/private/var/preferences", 0755, 0, 0 },
++		{ "/private/var/root", 0750, 0, 0 },
++		{ "/private/var/root/Library", 0755, 0, 0 },
++		{ "/private/var/root/Library/Preferences", 0700, 0, 0 },
++		{ "/private/var/run", 0775, 0, 0 },
++		{ "/private/var/tmp", 01777, 0, 0 },
++		{ "/private/var/vm", 0755, 0, 0 },
++	};
++	vfs_context_t ctx = vfs_context_kernel();
++	char message[160];
++	int error = kernel_mount("ramfs", NULLVP, NULLVP, "/private/var",
++	    NULL, 0, MNT_DONTBROWSE, KERNEL_MOUNT_NOAUTH, ctx);
++	if (error != 0) {
++		snprintf(message, sizeof(message), "lmi: cannot mount ramfs at /private/var: %d\n", error);
++		loader_log_line(message);
++		return error;
++	}
++	error = lmi_prepare_keychain_directory(ctx);
++	snprintf(message, sizeof(message), "lmi: prepare securityd keychain directory: %d\n", error);
++	loader_log_line(message);
++	if (error != 0) {
++		return error;
++	}
++	if (ramfs_disk_data_loaded()) {
++		loader_log_line("lmi: restored /private/var from darwin_var\n");
++		int ma_err = symlinkat_internal(ctx, CAST_USER_ADDR_T("/System/Library/LmiMobileAsset"),
++		    AT_FDCWD, CAST_USER_ADDR_T("/private/var/MobileAsset"), UIO_SYSSPACE);
++		snprintf(message, sizeof(message), "lmi: MobileAsset symlink -> %d\n", ma_err);
++		loader_log_line(message);
++		if (ma_err == EEXIST) {
++			int p_err = symlinkat_internal(ctx, CAST_USER_ADDR_T("/System/Library/LmiMobileAsset/PreinstalledAssetsV2"),
++			    AT_FDCWD, CAST_USER_ADDR_T("/private/var/MobileAsset/PreinstalledAssetsV2"), UIO_SYSSPACE);
++			int a_err = symlinkat_internal(ctx, CAST_USER_ADDR_T("/System/Library/LmiMobileAsset/AssetsV2"),
++			    AT_FDCWD, CAST_USER_ADDR_T("/private/var/MobileAsset/AssetsV2"), UIO_SYSSPACE);
++			snprintf(message, sizeof(message), "lmi: MobileAsset sub-symlinks Preinstalled=%d AssetsV2=%d\n", p_err, a_err);
++			loader_log_line(message);
++		}
++		/* One-shot rescan of newly merged /Applications/*.app without touching SetupDone. */
++		struct vnode_attr marker_va;
++		VATTR_INIT(&marker_va);
++		VATTR_SET(&marker_va, va_mode, 0755);
++		VATTR_SET(&marker_va, va_uid, 0);
++		VATTR_SET(&marker_va, va_gid, 0);
++		if (mkdir1at(ctx, CAST_USER_ADDR_T("/private/var/.lmi_apps_rescan_v4"),
++		    &marker_va, AT_FDCWD, UIO_SYSSPACE) == 0) {
++			lmi_seen_logged = 0;
++			lmi_purge_recursive(ctx, "/private/var", 0);
++			loader_log_line("lmi: completed recursive LaunchServices/MobileInstallation cache purge\n");
++		}
++		if (mkdir1at(ctx, CAST_USER_ADDR_T("/private/var/.lmi_model_v57_v4"),
++		    &marker_va, AT_FDCWD, UIO_SYSSPACE) == 0) {
++			int mgerr = unlink1(ctx, NULLVP,
++			    CAST_USER_ADDR_T("/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"),
++			    UIO_SYSSPACE, 0);
++			extern int lmi_dt_patched_count;
++			snprintf(message, sizeof(message), "lmi: purged MobileGestalt cache for V57 v4 -> %d (dt_patched=%d)\n", mgerr, lmi_dt_patched_count);
++			loader_log_line(message);
++		}
++		if (mkdir1at(ctx, CAST_USER_ADDR_T("/private/var/.lmi_poster_reset_v3"),
++		    &marker_va, AT_FDCWD, UIO_SYSSPACE) == 0) {
++			int rerr = renameat_internal(ctx, AT_FDCWD,
++			    CAST_USER_ADDR_T("/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore"),
++			    AT_FDCWD,
++			    CAST_USER_ADDR_T("/private/var/mobile/Library/Application Support/PRBPosterExtensionDataStore.old"),
++			    UIO_SYSSPACE, 0);
++			snprintf(message, sizeof(message), "lmi: renamed PRBPosterExtensionDataStore -> %d\n", rerr);
++			loader_log_line(message);
++		}
++		return 0;
++	}
++	for (size_t i = 0; i < sizeof(directories) / sizeof(directories[0]); i++) {
++		struct vnode_attr va;
++		VATTR_INIT(&va);
++		VATTR_SET(&va, va_mode, directories[i].mode);
++		VATTR_SET(&va, va_uid, directories[i].uid);
++		VATTR_SET(&va, va_gid, directories[i].gid);
++		error = mkdir1at(ctx, CAST_USER_ADDR_T(directories[i].path), &va,
++		    AT_FDCWD, UIO_SYSSPACE);
++		if (error != 0) {
++			snprintf(message, sizeof(message), "lmi: cannot seed %s: %d\n", directories[i].path, error);
++			loader_log_line(message);
++			return error;
++		}
++	}
++	error = symlinkat_internal(ctx, CAST_USER_ADDR_T("/usr/share/zoneinfo.default"), AT_FDCWD,
++	    CAST_USER_ADDR_T("/private/var/db/timezone/zoneinfo"), UIO_SYSSPACE);
++	if (error != 0) {
++		snprintf(message, sizeof(message), "lmi: cannot seed timezone symlink: %d\n", error);
++		loader_log_line(message);
++		return error;
++	}
++	error = lmi_seed_persona_manifest(ctx);
++	snprintf(message, sizeof(message), "lmi: seed persona manifest: %d\n", error);
++	loader_log_line(message);
++	if (error != 0) {
++		return error;
++	}
++	return ramfs_disk_finish_seed();
++}
++
+ int
+ mkdir(proc_t p, struct mkdir_args *uap, __unused int32_t *retval)
+ {
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index c2ef4d6..1e7799b 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -40,12 +40,15 @@
+ #include <arm64/instructions.h>
+ 
+ #include <kern/clock.h>
++#include <kern/counter.h>
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
+ #include <kern/restartable.h>
+ #include <kern/socd_client.h>
++#include <kern/startup.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <kern/zalloc_internal.h>
+ #include <mach/exception.h>
+ #include <mach/arm/traps.h>
+@@ -1265,6 +1268,54 @@ static int      pac_patch_enabled = -1;   /* -1 = lazy-init; else category mask
+ static uint64_t pac_patch_pages;
+ static uint64_t pac_patch_instrs;
+ 
++static bool pac_rewrite_open_logged;
++
++#if defined(STAR_ARM64E_USERLAND)
++/* Pure emulation can account locally and report from a worker. Keep the
++ * original observation window for the optional page-rewrite path. */
++SCALABLE_COUNTER_DEFINE(pac_percpu_traps);
++static bool pac_use_percpu_stats;
++static thread_call_t pac_stats_call;
++
++static void
++pac_stats_report(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	static uint64_t previous;
++	uint64_t traps = counter_load(&pac_percpu_traps);
++	uint64_t deadline;
++
++	if (traps != previous) {
++		char line[144];
++		snprintf(line, sizeof(line), "\npac: traps=%llu (+%llu) patched=%llu gate=%d\n",
++		    (unsigned long long)traps, (unsigned long long)(traps - previous),
++		    (unsigned long long)os_atomic_load(&pac_patch_instrs, relaxed),
++		    pac_rewrite_open_logged ? 1 : 0);
++		loader_log_line(line);
++		previous = traps;
++	}
++	clock_interval_to_deadline(5, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(pac_stats_call, deadline);
++}
++
++__startup_func
++static void
++pac_stats_init(void)
++{
++	uint32_t enabled = 0;
++
++	if (!PE_parse_boot_argn("pac_stats_percpu", &enabled, sizeof(enabled)) || enabled != 1) {
++		return;
++	}
++	pac_stats_call = thread_call_allocate(pac_stats_report, NULL);
++	if (pac_stats_call != NULL) {
++		pac_use_percpu_stats = true;
++		loader_log_line("\npac: per-CPU accounting enabled\n");
++		pac_stats_report(NULL, NULL);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, pac_stats_init);
++#endif
++
+ /*
+  * Boot FIPS gate.  corecrypto.dylib's __TEXT is validated by the "fips" boot
+  * task (cc_fips_test) against an embedded MAC.  Rewriting RETAA in those pages
+@@ -1361,7 +1412,8 @@ pac_rewrite_allowed(void)
+ 	if (mach_absolute_time() < pac_cfg.rewrite_deadline) {
+ 		return false;
+ 	}
+-	if (pac_patch_pages >= pac_cfg.page_budget) {
++	if (pac_cfg.page_budget != 0 &&
++	    os_atomic_load(&pac_patch_instrs, relaxed) >= pac_cfg.page_budget) {
+ 		return false;
+ 	}
+ 	return true;
+@@ -1461,22 +1513,23 @@ pac_patch_encode(uint32_t instr, uint32_t mask)
+ 	}
+ 
+ 	/* Authenticated indirect branches: Rn is the plain target. */
+-	if ((mask & PAC_PATCH_BR) == 0) return 0;
+-	base = instr & 0xfffffc00u;
+ 	rn = (instr >> 5) & 0x1fu;
+-	switch (base) {
+-	case 0xd71f0800u:                       /* braa  Xn, Xm  */
+-	case 0xd71f0c00u:                       /* braab Xn, Xm  */
+-	case 0xd61f0800u:                       /* braaz Xn      */
+-	case 0xd61f0c00u:                       /* brabz Xn      */
+-		return 0xd61f0000u | (rn << 5);         /* br  Xn */
+-	case 0xd73f0800u:                       /* blraa  Xn, Xm */
+-	case 0xd73f0c00u:                       /* blraab Xn, Xm */
+-	case 0xd63f0800u:                       /* blraaz Xn     */
+-	case 0xd63f0c00u:                       /* blrabz Xn     */
+-		return 0xd63f0000u | (rn << 5);         /* blr Xn */
+-	default:
+-		break;
++	if ((mask & PAC_PATCH_BR) != 0) {
++		base = instr & 0xfffffc00u;
++		switch (base) {
++		case 0xd71f0800u:                       /* braa  Xn, Xm  */
++		case 0xd71f0c00u:                       /* braab Xn, Xm  */
++		case 0xd61f0800u:                       /* braaz Xn      */
++		case 0xd61f0c00u:                       /* brabz Xn      */
++			return 0xd61f0000u | (rn << 5);         /* br  Xn */
++		case 0xd73f0800u:                       /* blraa  Xn, Xm */
++		case 0xd73f0c00u:                       /* blraab Xn, Xm */
++		case 0xd63f0800u:                       /* blraaz Xn     */
++		case 0xd63f0c00u:                       /* blrabz Xn     */
++			return 0xd63f0000u | (rn << 5);         /* blr Xn */
++		default:
++			break;
++		}
+ 	}
+ 
+ 	/*
+@@ -1512,18 +1565,118 @@ pac_patch_encode(uint32_t instr, uint32_t mask)
+ }
+ 
+ /*
+- * Rewrite every PAC instruction on the 4K page holding the faulting PC.  Called
+- * on the emulated path; the caller has already performed the instruction's
+- * semantics for this occurrence.
++ * Rewrite ONLY the single faulting PAC instruction at pc.  Scanning a whole
++ * 16 KB __TEXT page can corrupt embedded literal-pool/jump-table words whose
++ * bit pattern happens to match a PAC encoding and costs a full-page I-cache
++ * flush.  Patching only the exact word that just trapped as a valid PAC
++ * instruction is guaranteed to touch real code and flushes one cache line.
+  */
++#define PAC_ANNIBALE_MAX_TASKS 16
++struct pac_annibale_slot {
++	void     *task;
++	uint64_t driver_lo;
++	uint64_t driver_hi;
++	uint64_t air_lo;
++	uint64_t air_hi;
++};
++static struct pac_annibale_slot pac_annibale_slots[PAC_ANNIBALE_MAX_TASKS];
++static uint32_t pac_annibale_next = 0;
++
++static int
++pac_patch_exact_insn(task_t task, uint64_t va, uint32_t expected, uint32_t replacement)
++{
++	uint32_t cur = 0;
++	if (task == TASK_NULL || task->map == VM_MAP_NULL) {
++		return 0;
++	}
++	if (copyin((user_addr_t)va, (char *)&cur, sizeof(cur)) != 0 || cur != expected) {
++		return 0;
++	}
++	pmap_t pmap = vm_map_pmap(task->map);
++	if (pmap == PMAP_NULL) {
++		return 0;
++	}
++	ppnum_t pn = pmap_find_phys(pmap, (addr64_t)va);
++	if (pn == 0) {
++		return 0;
++	}
++	pmap_paddr_t pa = ((pmap_paddr_t)pn << PAGE_SHIFT) | (va & PAGE_MASK);
++	uint32_t *slot = (uint32_t *)phystokv(pa);
++	__asm__ volatile("stlr %w0, [%1]" :: "r"(replacement), "r"(slot) : "memory");
++	__asm__ volatile(
++	    "dc cvau, %0\n\t"
++	    "dsb ish\n\t"
++	    "ic ivau, %1\n\t"
++	    "dsb ish\n\t"
++	    "isb"
++	    :: "r"(slot), "r"(va) : "memory");
++	return 1;
++}
++
++static bool pac_air_fnv_patched = false;
++
++void pac_register_annibale_images(void *task, uint64_t driver_base, uint64_t air_base);
++void
++pac_register_annibale_images(void *task, uint64_t driver_base, uint64_t air_base)
++{
++	if (task == NULL || (driver_base == 0 && air_base == 0)) {
++		return;
++	}
++	uint32_t idx = os_atomic_inc_orig(&pac_annibale_next, relaxed) % PAC_ANNIBALE_MAX_TASKS;
++	pac_annibale_slots[idx].driver_lo = driver_base ? (driver_base + 0x4000ULL) : 0;
++	pac_annibale_slots[idx].driver_hi = driver_base ? (driver_base + 0x30000ULL) : 0;
++	pac_annibale_slots[idx].air_lo = air_base ? (air_base + 0x4000ULL) : 0;
++	pac_annibale_slots[idx].air_hi = air_base ? (air_base + 0x460000ULL) : 0;
++	__asm__ volatile("dmb ishst" ::: "memory");
++	pac_annibale_slots[idx].task = task;
++
++	if (air_base != 0 && !pac_air_fnv_patched) {
++		int ok = 0;
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x7144ULL, 0x9b097d73u, 0x8b0b1573u);
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x714cULL, 0x9100218cu, 0x9102018cu);
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x15b24ULL, 0x9b187d59u, 0x8b0a1559u);
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x15b28ULL, 0x91000508u, 0x91004108u);
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x15b2cULL, 0xf1000529u, 0xf1004129u);
++		ok += pac_patch_exact_insn((task_t)task, air_base + 0x15b30ULL, 0x54ffff61u, 0x54ffff68u);
++		if (ok > 0) {
++			pac_air_fnv_patched = true;
++			char note[128];
++			snprintf(note, sizeof(note), "lmi: patched libannibaleair FNV-1a fast-stride (ok=%d/6)\n", ok);
++			loader_log_line(note);
++		}
++	}
++}
++
++static inline bool
++pac_pc_is_patchable(uint64_t pc)
++{
++	if (pc >= 0x180000000ULL && pc < 0x300000000ULL) {
++		return true;
++	}
++	void *cur = (void *)current_task();
++	if (cur == NULL) {
++		return false;
++	}
++	for (uint32_t i = 0; i < PAC_ANNIBALE_MAX_TASKS; i++) {
++		if (pac_annibale_slots[i].task == cur) {
++			if ((pc >= pac_annibale_slots[i].driver_lo && pc < pac_annibale_slots[i].driver_hi) ||
++			    (pc >= pac_annibale_slots[i].air_lo && pc < pac_annibale_slots[i].air_hi)) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ static void
+-pac_patch_page(uint64_t pc)
++pac_patch_instruction(uint64_t pc, uint32_t instr)
+ {
+ 	task_t          task;
+ 	pmap_t          pmap;
+ 	ppnum_t         pp;
+ 	uint32_t       *insns;
+-	uint32_t        rewritten = 0;
++	uint32_t       *slot;
++	uint32_t        now;
+ 	vm_offset_t     page;
+ 
+ 	if (__improbable(pac_patch_enabled < 0)) {
+@@ -1532,16 +1685,12 @@ pac_patch_page(uint64_t pc)
+ 		pac_patch_enabled = (int)(v & 0xfu);
+ 		pac_load_config();
+ 	}
+-	if (!pac_rewrite_allowed()) {
++	if (pac_patch_enabled <= 0) {
+ 		return;
+ 	}
+-	if (__improbable(!pac_cfg.rewrite_open_logged)) {
+-		char note[160];
+-		pac_cfg.rewrite_open_logged = true;
+-		snprintf(note, sizeof(note),
+-		    "\npac: rewrite gate OPEN delay=%us budget=%u burst=%u\n",
+-		    pac_cfg.delay_secs, pac_cfg.page_budget, pac_cfg.burst);
+-		loader_log_line(note);
++	if (__improbable(pac_cfg.rewrite_deadline == 0)) {
++		clock_interval_to_deadline(pac_cfg.delay_secs, NSEC_PER_SEC,
++		    &pac_cfg.rewrite_deadline);
+ 	}
+ 
+ 	if (__improbable(pac_patch_fips < 0)) {
+@@ -1550,28 +1699,56 @@ pac_patch_page(uint64_t pc)
+ 		pac_patch_fips = v ? 1 : 0;
+ 	}
+ 	if (pac_patch_fips != 0 && pac_fips_state != 2) {
+-		/* state 1: 20s grace after last cc_fips trap.  One clock read. */
++		/* Observe cc_fips_test BEFORE checking rewrite_deadline so a
++		 * boot delay never misses the short-lived early-boot POST. */
+ 		if (pac_fips_state == 1) {
+-			if (mach_absolute_time() < pac_fips_deadline) {
+-				return;
+-			}
+-			pac_fips_state = 2;       /* grace expired: POST done */
+-		} else if ((pac_emu_hits & 0x3ffu) == 0) {
+-			extern void proc_selfname(char *buf, int size);
+-			char comm[64];
+-
+-			proc_selfname(comm, sizeof(comm));
+-			if (pac_name_has_cc_fips(comm)) {
+-				pac_fips_state = 1;
+-				clock_interval_to_deadline(20, NSEC_PER_SEC,
+-				    &pac_fips_deadline);
++			if (mach_absolute_time() >= pac_fips_deadline) {
++				pac_fips_state = 2;       /* grace expired: POST done */
+ 			}
+-			return;   /* gated until POST grace expires */
+ 		} else {
+-			return;   /* before fips: no rewrite */
++			static uint32_t pac_fips_probe;
++			if ((os_atomic_inc_orig(&pac_fips_probe, relaxed) & 0x3ffu) == 0) {
++				extern void proc_selfname(char *buf, int size);
++				char comm[64];
++
++				proc_selfname(comm, sizeof(comm));
++				if (pac_name_has_cc_fips(comm)) {
++					pac_fips_state = 1;
++					clock_interval_to_deadline(20, NSEC_PER_SEC,
++					    &pac_fips_deadline);
++				}
++			}
++		}
++		if (pac_fips_state != 2) {
++			return;
++		}
++	}
++
++	if (!pac_rewrite_allowed()) {
++		return;
++	}
++	if (__improbable(!pac_cfg.rewrite_open_logged)) {
++		if (!os_atomic_xchg(&pac_cfg.rewrite_open_logged, true, acq_rel)) {
++			char note[160];
++			pac_rewrite_open_logged = true;
++			snprintf(note, sizeof(note),
++			    "\npac: rewrite gate OPEN mask=0x%x delay=%us budget=%u (shared-region single-insn)\n",
++			    (unsigned int)pac_patch_enabled, pac_cfg.delay_secs, pac_cfg.page_budget);
++			loader_log_line(note);
+ 		}
+ 	}
+ 
++	/* Patch dyld_shared_cache pages AND registered ad-hoc annibale GPU/AIR dylibs
++	 * (libannibalemetal.dylib + libannibaleair.dylib), never platform main executables. */
++	if (!pac_pc_is_patchable(pc)) {
++		return;
++	}
++
++	now = pac_patch_encode(instr, (uint32_t)pac_patch_enabled);
++	if (now == 0 || now == instr) {
++		return;
++	}
++
+ 	task = current_task();
+ 	if (task == TASK_NULL || task->map == VM_MAP_NULL) {
+ 		return;
+@@ -1592,7 +1769,7 @@ pac_patch_page(uint64_t pc)
+ 	if (pp == 0) {
+ 		pp = pmap_find_phys(pmap, (addr64_t)page);
+ 	}
+-	if (pp == 0) {
++	if (pp == 0 || !isphysmem(ptoa(pp))) {
+ 		return;
+ 	}
+ 	insns = (uint32_t *)phystokv(ptoa(pp));
+@@ -1600,41 +1777,18 @@ pac_patch_page(uint64_t pc)
+ 		return;
+ 	}
+ 
+-	/* Bounded work per observation window: spread icache-flush cost so a
+-	 * single burst of first-touch traps cannot stall a render pipeline. */
+-	if (pac_cfg.burst_used >= pac_cfg.burst) {
+-		return;
+-	}
+-	pac_cfg.burst_used++;
+-
+-	for (unsigned int i = 0; i < PAGE_SIZE / sizeof(uint32_t); i++) {
+-		uint32_t now = pac_patch_encode(insns[i], (uint32_t)pac_patch_enabled);
+-		if (now != 0 && now != insns[i]) {
+-			insns[i] = now;
+-			rewritten++;
+-		}
+-	}
+-
+-	/*
+-	 * Always sync, even when this call changed nothing: another core may
+-	 * still hold stale I-cache lines for a page that was rewritten through a
+-	 * different mapping.  Each core gets at most one extra trap, and only
+-	 * its own I-cache is invalidated here, which is the right scope.
+-	 */
+-	cache_sync_page(pp);
+-
+-	if (rewritten != 0) {
+-		pac_patch_pages++;
+-		pac_patch_instrs += rewritten;
+-		if (__improbable(pac_patch_pages <= 24)) {
+-			char note[128];
+-			snprintf(note, sizeof(note),
+-			    "\npac: page 0x%llx n=%u total=%llu\n",
+-			    (unsigned long long)page, rewritten,
+-			    (unsigned long long)pac_patch_instrs);
+-			loader_log_line(note);
+-		}
++	slot = &insns[(pc & (uint64_t)PAGE_MASK) >> 2];
++	if (__atomic_load_n(slot, __ATOMIC_RELAXED) == instr) {
++		__atomic_store_n(slot, now, __ATOMIC_RELEASE);
++		os_atomic_inc(&pac_patch_instrs, relaxed);
+ 	}
++	__asm__ volatile(
++	    "dc cvau, %0\n\t"
++	    "dsb ish\n\t"
++	    "ic ivau, %0\n\t"
++	    "dsb ish\n\t"
++	    "isb\n\t"
++	    :: "r"(slot) : "memory");
+ }
+ 
+ static bool
+@@ -1655,6 +1809,25 @@ pac_emu_instruction(arm_saved_state_t *state, uint32_t instr)
+ 		return false;
+ 	}
+ 
++	/*
++	 * Concurrent PAC JIT race: another core already patched this exact PC
++	 * in dyld_shared_cache to a plain ARM64 instruction before our COPYIN
++	 * ran.  Must run BEFORE the 0xd61f/0xd63f branch check below, which
++	 * otherwise returns false on plain br/blr and triggers SIGILL.
++	 */
++	if (pac_rewrite_open_logged &&
++	    pac_pc_is_patchable(pc) &&
++	    (instr == 0xd503201fu ||                     /* nop */
++	    instr == 0xd65f03c0u ||                      /* ret */
++	    (instr & 0xfffffc1fu) == 0xd61f0000u ||      /* br Xn */
++	    (instr & 0xfffffc1fu) == 0xd63f0000u ||      /* blr Xn */
++	    (instr & 0xffffffe0u) == 0xaa1f03e0u ||      /* mov Xd, xzr */
++	    (instr & 0xffc00000u) == 0xf9400000u ||      /* ldr Xt, [Xn, #imm] */
++	    (instr & 0xffe00c00u) == 0xf8400000u)) {     /* ldur Xt, [Xn, #imm] */
++		__asm__ volatile("ic iallu\n\tdsb nsh\n\tisb" ::: "memory");
++		return true;
++	}
++
+ 	/*
+ 	 * Data-processing (1 source): PAC, AUT and XPAC forms.  With keys disabled
+ 	 * every one of these is a no-op on the pointer, so just skip it.
+@@ -1756,10 +1929,17 @@ pac_emu_instruction(arm_saved_state_t *state, uint32_t instr)
+ 	return false;
+ 
+ emulated:
++#if defined(STAR_ARM64E_USERLAND)
++	if (pac_use_percpu_stats) {
++		counter_inc(&pac_percpu_traps);
++		pac_patch_instruction(pc, instr);
++		return true;
++	}
++#endif
+ 	pac_emu_hits++;
+ 	/* The semantics for this occurrence are done; make sure it is the last
+-	 * time this page takes the slow path. */
+-	pac_patch_page(pc);
++	 * time this instruction takes the slow path. */
++	pac_patch_instruction(pc, instr);
+ 	if (__improbable((pac_emu_hits & 0x3ffffu) == 0)) {
+ 		char stat[176];
+ 		pac_cfg.burst_used = 0;   /* replenish once per 256k traps */
+@@ -1840,6 +2020,16 @@ handle_uncategorized(arm_saved_state_t *state)
+ 	    pac_emu_instruction(state, instr)) {
+ 		return;
+ 	}
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && pac_rewrite_open_logged) {
++		static uint32_t pac_sigill_logged;
++		if (pac_sigill_logged < 16) {
++			char note[128];
++			pac_sigill_logged++;
++			snprintf(note, sizeof(note), "\npac_sigill: instr=0x%08x at pc 0x%llx\n",
++			    instr, (unsigned long long)get_saved_state_pc(state));
++			loader_log_line(note);
++		}
++	}
+ 
+ 	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
+ 		if (IS_ARM_GDB_TRAP(instr)) {
