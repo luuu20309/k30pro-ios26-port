@@ -22,6 +22,7 @@
 | **Status Bar, Home Indicator & Native Identity** | ✅ Verified on Device | `fbwidth=1125 fbheight=2436` + `artwork-device-subtype=2436` eliminates the top red `rdar:45025538` bar and restores the normal time/status bar and Face ID Home Indicator; `PE_init_platform` patches DeviceTree to native iOS 26 `V57 / V57AP / iPhone18,3` (`chip-id=0x8150`, `board-id=0x08`, `platform-name=t8150`), eliminating the `D22.Default.plist` alert. |
 | **Full System Apps, zh-Hans & Wallpapers** | ✅ Verified on Device | Full 9.88 GiB iOS 26.6.2 APFS root volume (259 system apps including merged `staged_system_apps`, Simplified Chinese, `MobileAsset/PreinstalledAssetsV2` wallpapers); depth-7 `LaunchServices-*.csstore` purge fixed; all apps appear and open normally, wallpapers apply cleanly. |
 | **Settings → General → About** | ✅ Verified on Device | `apfs_vnops.c` masks `com.apple.cache_delete.public` in `launchd.plist` during APFS page-in, fixing the `deleted` hang so "About" opens instantaneously. |
+| **Display Brightness Control** | ✅ Verified on Device | System brightness slider adjusts panel brightness smoothly. |
 | **Touch & Hardware Buttons** | ✅ Verified on Device | FT3518 touch, Power, and Volume buttons work reliably. |
 | **Bluetooth (QCA6390 BT)** | ⬜ Planned | To be ported from `k30pro-ios-por` and `k60pro-ios26-adaptation`. |
 | **Speaker Audio (TFA9874 + ADSP)** | ⬜ Planned | To be ported from `k30pro-ios-por` (SD0 / gpio139 + NORTH/WEST TLMM tiles). |

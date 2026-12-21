@@ -24,6 +24,7 @@
 | **状态栏、Face ID 小白条与机型标识恢复** | ✅ 已完成并实机验证 | 帧缓冲设为 `fbwidth=1125 fbheight=2436` 搭配 `artwork-device-subtype=2436`，彻底消除屏幕顶部 `rdar:45025538` 红色警示条，恢复正常时间/状态栏与底部 Face ID 小白条手势；`PE_init_platform` 将 DeviceTree 修正为原生 iOS 26 机型 `V57 / V57AP / iPhone18,3`（`chip-id=0x8150`、`board-id=0x08`、`platform-name=t8150`），消除 `D22.Default.plist` 弹窗 |
 | **完整系统应用、简体中文与壁纸** | ✅ 已完成并实机验证 | 9.88 GiB 完整 iOS 26.6.2 APFS 系统卷（合并全部 259 个系统应用、简体中文、`MobileAsset/PreinstalledAssetsV2` 壁纸资源），修复深度 7 的 `LaunchServices-*.csstore` 缓存清理，应用图标正常显示并可打开，壁纸可正常设置生效 |
 | **设置 → 通用 → 关于本机** | ✅ 已完成并实机验证 | `apfs_vnops.c` 按页加载阶段屏蔽 `launchd.plist` 中 `com.apple.cache_delete.public`，彻底解决点击「关于本机」卡死无响应的问题，现可秒开 |
+| **屏幕亮度调节** | ✅ 已完成并实机验证 | 系统亮度滑块可正常调节面板亮度 |
 | **触控与实体按键** | ✅ 已完成并实机验证 | FT3518 触控、电源键与音量键均正常工作 |
 | **蓝牙（QCA6390 BT）** | ⬜ 未开始 | 计划参考 `k30pro-ios-por` 与 `k60pro-ios26-adaptation` 移植 |
 | **外放音频（TFA9874 + ADSP）** | ⬜ 未开始 | 计划参考 `k30pro-ios-por` 移植（SD0 / gpio139 + NORTH/WEST tile 分离） |
@@ -62,6 +63,7 @@
 | **Status Bar, Home Indicator & Native Identity** | ✅ Verified on Device | `fbwidth=1125 fbheight=2436` + `artwork-device-subtype=2436` eliminates the top red `rdar:45025538` bar and restores the normal time/status bar and Face ID Home Indicator; `PE_init_platform` patches DeviceTree to native iOS 26 `V57 / V57AP / iPhone18,3` (`chip-id=0x8150`, `board-id=0x08`, `platform-name=t8150`), eliminating the `D22.Default.plist` alert. |
 | **Full System Apps, zh-Hans & Wallpapers** | ✅ Verified on Device | Full 9.88 GiB iOS 26.6.2 APFS root volume (259 system apps including merged `staged_system_apps`, Simplified Chinese, `MobileAsset/PreinstalledAssetsV2` wallpapers); depth-7 `LaunchServices-*.csstore` purge fixed; all apps appear and open normally, wallpapers apply cleanly. |
 | **Settings → General → About** | ✅ Verified on Device | `apfs_vnops.c` masks `com.apple.cache_delete.public` in `launchd.plist` during APFS page-in, fixing the `deleted` hang so "About" opens instantaneously. |
+| **Display Brightness Control** | ✅ Verified on Device | System brightness slider adjusts panel brightness smoothly. |
 | **Touch & Hardware Buttons** | ✅ Verified on Device | FT3518 touch, Power, and Volume buttons work reliably. |
 | **Bluetooth (QCA6390 BT)** | ⬜ Planned | To be ported from `k30pro-ios-por` and `k60pro-ios26-adaptation`. |
 | **Speaker Audio (TFA9874 + ADSP)** | ⬜ Planned | To be ported from `k30pro-ios-por` (SD0 / gpio139 + NORTH/WEST TLMM tiles). |
